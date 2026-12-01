@@ -11,11 +11,16 @@ const flushIO = () => vi.advanceTimersByTimeAsync(0);
 
 vi.mock('@/lib/stealthFetch', () => ({ stealthFetch: vi.fn(), stealthHeaders: vi.fn(() => ({})) }));
 /* Keep these cases on the live fetch path; a saved catalogue would answer
-   for them before any upstream was asked. */
-beforeEach(() => { process.env.OSIRIS_CCTV_SNAPSHOT = 'off'; vi.useFakeTimers(); vi.resetAllMocks(); clearSourceCache(); clearCctvRefreshes(); });
+   for them before any upstream was asked. The sources that use plain fetch
+   never answer here: asking for every region would otherwise reach dozens of
+   agencies over the network, and the cases would wait on their replies. */
+beforeEach(() => {
+  process.env.OSIRIS_CCTV_SNAPSHOT = 'off'; vi.useFakeTimers(); vi.resetAllMocks(); clearSourceCache(); clearCctvRefreshes();
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+});
 /* Drain first: a mock that never settles is holding a pool slot, and the pool
    is module state shared with the next case. */
-afterEach(async () => { await flushIO(); await vi.advanceTimersByTimeAsync(30_000); vi.useRealTimers(); });
+afterEach(async () => { await flushIO(); await vi.advanceTimersByTimeAsync(30_000); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('CCTV partial responses', () => {
   it('returns a completed region without scheduling unnecessary retries', async () => {
@@ -139,6 +144,25 @@ describe('CCTV partial responses', () => {
 
     const bad = await GET(new Request('http://localhost/api/cctv?bbox=1,2,3'));
     expect(bad.status).toBe(400);
+  });
+
+  /* Next.js compresses route responses itself and drops a route's own
+     Content-Encoding, so a pre-gzipped catalogue reached browsers gzipped
+     twice and no cameras loaded. */
+  it('serves the whole catalogue as plain JSON, even to a client that accepts gzip', async () => {
+    vi.mocked(stealthFetch).mockResolvedValue(Response.json([]));
+    const warm = await (await GET(new Request('http://localhost/api/cctv?region=us-east'))).json();
+    expect(warm.total).toBeGreaterThan(0);
+
+    vi.mocked(stealthFetch).mockReturnValue(new Promise(() => {}));
+    const pending = GET(new Request('http://localhost/api/cctv?region=all', { headers: { 'accept-encoding': 'gzip, deflate, br' } }));
+    await flushIO();
+    await vi.advanceTimersByTimeAsync(12_000);
+    const response = await pending;
+
+    expect(response.headers.get('Content-Encoding')).toBeNull();
+    expect(response.headers.get('ETag')).toBeTruthy(); // the prebuilt payload answered
+    expect((await response.json()).total).toBeGreaterThanOrEqual(warm.total);
   });
 
   it('allows a bounded retry for an empty/failed provider response', async () => {
